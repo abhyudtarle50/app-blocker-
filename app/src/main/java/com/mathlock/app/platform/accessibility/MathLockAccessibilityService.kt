@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import com.mathlock.app.MathLockApplication
 import com.mathlock.app.domain.model.AppLockStatus
+import com.mathlock.app.domain.model.NoNutNeverPolicy
 import com.mathlock.app.domain.model.PermanentBlockPolicy
 import com.mathlock.app.ui.blocked.PermanentBlockedActivity
 import com.mathlock.app.ui.challenge.ChallengeActivity
@@ -36,12 +37,15 @@ import kotlinx.coroutines.launch
  * Deterministic accessibility state machine for intercepting user-selected
  * protected apps and launching [ChallengeActivity].
  *
- * Privacy guarantee: window text (`rootInActiveWindow`) is inspected ONLY when
- * the active window itself strictly belongs to [TamperDetector.TAMPER_PACKAGES]
- * (`com.android.settings`, `com.miui.securitycenter`,
- * `com.google.android.settings.intelligence`) to detect attempts to tamper with
- * Burchatta Blocker's own App Info screen. Other apps' screen content, messages,
- * and keystrokes are never read.
+ * Privacy guarantee: window text (`rootInActiveWindow`) is inspected ONLY when:
+ * 1. The active window strictly belongs to [TamperDetector.TAMPER_PACKAGES]
+ *    (`com.android.settings`, `com.miui.securitycenter`,
+ *    `com.google.android.settings.intelligence`) to detect attempts to tamper with
+ *    Burchatta Blocker's own App Info screen (or Private DNS while No Nut Never is locked).
+ * 2. The optional timer-locked No Nut Never mode is active AND the active window
+ *    belongs to a browser package, in which case ONLY URL/address-bar nodes matching
+ *    [NoNutNeverDetector.URL_BAR_VIEW_ID_TOKENS] are read to filter adult websites.
+ * Messages, keystrokes, and non-browser app content are never read.
  */
 class MathLockAccessibilityService : AccessibilityService() {
 
@@ -53,6 +57,9 @@ class MathLockAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var permanentBlockedApps: Map<String, Long> = emptyMap()
+
+    @Volatile
+    private var noNutNeverLockedUntilEpochMs: Long = 0L
 
     @Volatile
     private var shouldGuardAppInfo: Boolean = false
@@ -68,6 +75,9 @@ class MathLockAccessibilityService : AccessibilityService() {
     private val lastTamperContentCheckMs = AtomicLong(0L)
     private val lastCalculatorBlockedMs = AtomicLong(0L)
     private val lastCalculatorToastMs = AtomicLong(0L)
+    private val lastAdultSiteCheckMs = AtomicLong(0L)
+    private val lastAdultSiteBlockActionMs = AtomicLong(0L)
+    private val lastAdultSiteToastMs = AtomicLong(0L)
 
     @Volatile
     private var tamperFallbackRunnable: Runnable? = null
@@ -120,15 +130,44 @@ class MathLockAccessibilityService : AccessibilityService() {
         app.permissionHealthChecker.refresh()
 
         serviceScope.launch {
+            runCatching {
+                assets.open(ADULT_DOMAINS_ASSET).use { stream ->
+                    NoNutNeverDetector.loadDomains(stream)
+                }
+                Log.d(TAG, "Loaded ${NoNutNeverDetector.getLoadedDomainCount()} adult domains")
+            }.onFailure { error ->
+                Log.e(TAG, "Failed to load $ADULT_DOMAINS_ASSET", error)
+            }
+        }
+
+        serviceScope.launch {
             app.protectedAppsRepository.observeProtectedPackages().collectLatest { packages ->
                 protectedPackages = packages
-                shouldGuardAppInfo = TamperDetector.shouldGuardAppInfo(packages, permanentBlockedApps)
+                shouldGuardAppInfo = TamperDetector.shouldGuardAppInfo(
+                    protectedPackages = packages,
+                    permanentBlockedApps = permanentBlockedApps,
+                    noNutNeverLockedUntilEpochMs = noNutNeverLockedUntilEpochMs
+                )
             }
         }
         serviceScope.launch {
             app.preferencesRepository.observePermanentBlockedApps().collectLatest { blocked ->
                 permanentBlockedApps = blocked
-                shouldGuardAppInfo = TamperDetector.shouldGuardAppInfo(protectedPackages, blocked)
+                shouldGuardAppInfo = TamperDetector.shouldGuardAppInfo(
+                    protectedPackages = protectedPackages,
+                    permanentBlockedApps = blocked,
+                    noNutNeverLockedUntilEpochMs = noNutNeverLockedUntilEpochMs
+                )
+            }
+        }
+        serviceScope.launch {
+            app.preferencesRepository.observeNoNutNeverLockedUntilEpochMs().collectLatest { untilMs ->
+                noNutNeverLockedUntilEpochMs = untilMs
+                shouldGuardAppInfo = TamperDetector.shouldGuardAppInfo(
+                    protectedPackages = protectedPackages,
+                    permanentBlockedApps = permanentBlockedApps,
+                    noNutNeverLockedUntilEpochMs = untilMs
+                )
             }
         }
     }
@@ -140,11 +179,19 @@ class MathLockAccessibilityService : AccessibilityService() {
         if (pkg.isNullOrBlank()) return
 
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            // Only inspect content-change events inside strict tamper packages while guard is active.
-            if (!shouldGuardAppInfo ||
-                LockCoordinator.isTemporarySettingsAccessAllowed() ||
-                !TamperDetector.isTamperPackage(pkg)
-            ) {
+            val isTamperContentCandidate =
+                (shouldGuardAppInfo || isNoNutNeverActive()) &&
+                    !LockCoordinator.isTemporarySettingsAccessAllowed() &&
+                    TamperDetector.isTamperPackage(pkg)
+            val isBrowserContentCandidate =
+                isNoNutNeverActive() &&
+                    NoNutNeverDetector.isBrowserPackage(
+                        packageName = pkg,
+                        ownPackageName = packageName,
+                        launcherPackages = launcherPackages,
+                        imePackages = imePackages
+                    )
+            if (!isTamperContentCandidate && !isBrowserContentCandidate) {
                 return
             }
         } else if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -172,13 +219,16 @@ class MathLockAccessibilityService : AccessibilityService() {
                 // Always inspect the very first content update after a Settings screen transition.
                 lastTamperContentCheckMs.set(0L)
             }
-            if (!shouldGuardAppInfo) {
+            if (!shouldGuardAppInfo && !isNoNutNeverActive()) {
                 Log.d(TAG, "TAMPER_SKIP reason=no_protected_or_permanent_blocked_apps")
             } else if (LockCoordinator.isTemporarySettingsAccessAllowed()) {
                 Log.d(TAG, "TAMPER_SKIP reason=allowed_settings_access")
-            } else if (shouldBlockActiveTamperWindow(eventType, pkg)) {
-                handleTamperAttempt(pkg)
-                return
+            } else {
+                val tamperReason = evaluateActiveTamperWindow(eventType, pkg)
+                if (tamperReason != TamperReason.NONE) {
+                    handleTamperAttempt(pkg, tamperReason)
+                    return
+                }
             }
             if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
                 return
@@ -242,6 +292,31 @@ class MathLockAccessibilityService : AccessibilityService() {
                     runCatching { app.preferencesRepository.clearPermanentBlock(pkg) }
                 }
             }
+        }
+
+        // PRIORITY 2.75: No Nut Never adult-website filter (browser URL-bar only; incognito-only allowed).
+        if (!isLauncher &&
+            isNoNutNeverActive() &&
+            NoNutNeverDetector.isBrowserPackage(
+                packageName = pkg,
+                ownPackageName = packageName,
+                launcherPackages = launcherPackages,
+                imePackages = imePackages
+            )
+        ) {
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                lastAdultSiteCheckMs.set(0L)
+            }
+            val blockedHost = detectBlockedAdultHostInActiveBrowser(eventType, pkg)
+            if (blockedHost != null) {
+                handleAdultSiteBlocked(pkg, blockedHost)
+                return
+            }
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+                return
+            }
+        } else if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            return
         }
 
         val isProtected = !isLauncher && pkg in protectedPackages
@@ -520,50 +595,162 @@ class MathLockAccessibilityService : AccessibilityService() {
         val isMultiAppList: Boolean
     )
 
+    private enum class TamperReason {
+        NONE,
+        APP_INFO,
+        PRIVATE_DNS
+    }
+
+    private fun isNoNutNeverActive(): Boolean =
+        NoNutNeverPolicy.isActivelyLocked(noNutNeverLockedUntilEpochMs, System.currentTimeMillis())
+
     /**
      * Strictly checks the actual active foreground window (`rootInActiveWindow`),
      * never falling back to `event.source` or stale/null windows.
      */
-    private fun shouldBlockActiveTamperWindow(eventType: Int, eventPkg: String): Boolean {
+    private fun evaluateActiveTamperWindow(eventType: Int, eventPkg: String): TamperReason {
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             val now = SystemClock.elapsedRealtime()
             if (!tryAcquireDebounce(lastTamperContentCheckMs, now, TAMPER_CONTENT_CHECK_THROTTLE_MS)) {
-                return false
+                return TamperReason.NONE
             }
         }
 
-        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return false
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return TamperReason.NONE
         return try {
             val rootPkg = root.packageName?.toString()
+            val guardEnabled = shouldGuardAppInfo || isNoNutNeverActive()
             if (!LockCoordinator.canInspectForAppInfoTamper(
                     eventType = eventType,
                     eventPackageName = eventPkg,
                     activeWindowPackageName = rootPkg,
-                    shouldGuardAppInfo = shouldGuardAppInfo,
+                    shouldGuardAppInfo = guardEnabled,
                     ownPackageName = packageName,
                     launcherPackages = launcherPackages,
                     imePackages = imePackages
                 )
             ) {
-                return false
+                return TamperReason.NONE
             }
 
             val snapshot = collectScreenSnapshot(root)
-            LockCoordinator.shouldBlockAppInfo(
-                eventType = eventType,
-                eventPackageName = eventPkg,
-                activeWindowPackageName = rootPkg,
-                shouldGuardAppInfo = shouldGuardAppInfo,
-                screenTexts = snapshot.texts,
-                ownPackageName = packageName,
-                launcherPackages = launcherPackages,
-                imePackages = imePackages,
-                headerTexts = snapshot.headerTexts,
-                isMultiAppList = snapshot.isMultiAppList
-            )
+            if (shouldGuardAppInfo &&
+                TamperDetector.isTamperScreen(
+                    texts = snapshot.texts,
+                    headerTexts = snapshot.headerTexts,
+                    isMultiAppList = snapshot.isMultiAppList
+                )
+            ) {
+                return TamperReason.APP_INFO
+            }
+            if (isNoNutNeverActive() && TamperDetector.isPrivateDnsSettingsScreen(snapshot.texts)) {
+                return TamperReason.PRIVATE_DNS
+            }
+            TamperReason.NONE
         } finally {
             recycleNode(root)
         }
+    }
+
+    private fun shouldBlockActiveTamperWindow(eventType: Int, eventPkg: String): Boolean =
+        evaluateActiveTamperWindow(eventType, eventPkg) != TamperReason.NONE
+
+    /**
+     * Inspects ONLY browser address/URL-bar nodes matching [NoNutNeverDetector.URL_BAR_VIEW_ID_TOKENS]
+     * from the verified foreground browser window.
+     */
+    private fun detectBlockedAdultHostInActiveBrowser(eventType: Int, eventPkg: String): String? {
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            val now = SystemClock.elapsedRealtime()
+            if (!tryAcquireDebounce(lastAdultSiteCheckMs, now, ADULT_SITE_CHECK_THROTTLE_MS)) {
+                return null
+            }
+        }
+
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        return try {
+            val rootPkg = root.packageName?.toString()
+            if (rootPkg != eventPkg) {
+                return null
+            }
+            val urlBarTexts = collectBrowserUrlBarTexts(root)
+            if (urlBarTexts.isEmpty()) {
+                return null
+            }
+            NoNutNeverDetector.findBlockedHost(urlBarTexts)
+        } finally {
+            recycleNode(root)
+        }
+    }
+
+    private fun collectBrowserUrlBarTexts(root: AccessibilityNodeInfo): List<String> {
+        val urlTexts = ArrayList<String>(4)
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.add(root to 0)
+        var inspected = 0
+
+        try {
+            while (queue.isNotEmpty() && inspected < NoNutNeverDetector.MAX_URL_BAR_INSPECTED_NODES) {
+                val (node, depth) = queue.removeFirst()
+                val ownsNode = node !== root
+                inspected++
+
+                try {
+                    if (NoNutNeverDetector.isUrlBarNode(node.viewIdResourceName)) {
+                        node.text?.toString()?.takeIf { it.isNotBlank() }?.let(urlTexts::add)
+                        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let(urlTexts::add)
+                    }
+
+                    if (depth < NoNutNeverDetector.MAX_URL_BAR_TREE_DEPTH) {
+                        val childCount = node.childCount
+                        for (i in 0 until childCount) {
+                            if (inspected + queue.size >= NoNutNeverDetector.MAX_URL_BAR_INSPECTED_NODES) break
+                            val child = node.getChild(i) ?: continue
+                            queue.add(child to (depth + 1))
+                        }
+                    }
+                } finally {
+                    if (ownsNode) {
+                        recycleNode(node)
+                    }
+                }
+            }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val (remaining, _) = queue.removeFirst()
+                if (remaining !== root) {
+                    recycleNode(remaining)
+                }
+            }
+        }
+        return urlTexts
+    }
+
+    private fun handleAdultSiteBlocked(browserPkg: String, blockedHost: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (!tryAcquireDebounce(lastAdultSiteBlockActionMs, now, ADULT_SITE_ACTION_DEBOUNCE_MS)) {
+            return
+        }
+        Log.d(TAG, "NO_NUT_NEVER_BLOCK pkg=$browserPkg host=$blockedHost")
+        ignoreHomeUntilMs = System.currentTimeMillis() + HOME_ECHO_IGNORE_MS
+        performGlobalAction(GLOBAL_ACTION_BACK)
+
+        if (tryAcquireDebounce(lastAdultSiteToastMs, now, TOAST_DEBOUNCE_MS)) {
+            mainHandler.post {
+                Toast.makeText(
+                    applicationContext,
+                    "Blocked adult site (No Nut Never is active).",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        mainHandler.postDelayed({
+            val activePkg = peekActiveWindowPackage()
+            if (activePkg != null && activePkg !in launcherPackages && activePkg != packageName) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+            }
+        }, ADULT_SITE_HOME_DELAY_MS)
     }
 
     /**
@@ -696,7 +883,10 @@ class MathLockAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun handleTamperAttempt(sourcePkg: String) {
+    private fun handleTamperAttempt(
+        sourcePkg: String,
+        reason: TamperReason = TamperReason.APP_INFO
+    ) {
         val now = SystemClock.elapsedRealtime()
         if (!tryAcquireDebounce(lastTamperActionMs, now, TAMPER_ACTION_DEBOUNCE_MS)) {
             Log.d(TAG, "TAMPER_DEBOUNCE pkg=$sourcePkg")
@@ -707,7 +897,8 @@ class MathLockAccessibilityService : AccessibilityService() {
         val pendingTarget = LockCoordinator.pendingChallengePackage
         val deadline = LockCoordinator.pendingChallengeDeadlineEpochMs
 
-        if (pendingTarget != null &&
+        if (reason == TamperReason.APP_INFO &&
+            pendingTarget != null &&
             (deadline > nowWallMs || (deadline == 0L && LockCoordinator.challengeCurrentlyVisible))
         ) {
             // Case B: Active challenge session — bounce straight back to ChallengeActivity immediately.
@@ -746,21 +937,26 @@ class MathLockAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Case A: Exit App Info immediately with zero coroutine/DB wait.
-        if (pendingTarget != null) {
+        // Case A: Exit App Info / Private DNS immediately with zero coroutine/DB wait.
+        if (reason == TamperReason.APP_INFO && pendingTarget != null) {
             LockCoordinator.clearPendingChallenge()
             val app = applicationContext as MathLockApplication
             serviceScope.launch {
                 runCatching { app.preferencesRepository.clearChallengeDeadline(pendingTarget) }
             }
         }
-        Log.d(TAG, "TAMPER_EXIT_APP_INFO pkg=$sourcePkg")
+        val toastMessage = if (reason == TamperReason.PRIVATE_DNS) {
+            "Private DNS is locked while No Nut Never is active."
+        } else {
+            "App Info is locked while protection is active."
+        }
+        Log.d(TAG, "TAMPER_EXIT reason=$reason pkg=$sourcePkg")
         performGlobalAction(GLOBAL_ACTION_BACK)
         if (tryAcquireDebounce(lastTamperToastMs, now, TOAST_DEBOUNCE_MS)) {
             mainHandler.post {
                 Toast.makeText(
                     applicationContext,
-                    "App Info is locked while protection is active.",
+                    toastMessage,
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -768,7 +964,9 @@ class MathLockAccessibilityService : AccessibilityService() {
         cancelPendingTamperFallback()
         val fallback = Runnable {
             tamperFallbackRunnable = null
-            if (!shouldGuardAppInfo || LockCoordinator.isTemporarySettingsAccessAllowed()) {
+            if ((!shouldGuardAppInfo && !isNoNutNeverActive()) ||
+                LockCoordinator.isTemporarySettingsAccessAllowed()
+            ) {
                 return@Runnable
             }
             if (shouldBlockActiveTamperWindow(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, sourcePkg)) {
@@ -835,6 +1033,7 @@ class MathLockAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "MathLockA11y"
+        private const val ADULT_DOMAINS_ASSET = "adult_domains.txt"
         private const val MIUI_HOME_PACKAGE = "com.miui.home"
         private const val MIUI_SYSTEM_UI_PACKAGE = "com.miui.systemui"
         private const val PERMISSION_CONTROLLER_PACKAGE = "com.android.permissioncontroller"
@@ -843,6 +1042,9 @@ class MathLockAccessibilityService : AccessibilityService() {
         private const val TAMPER_ACTION_DEBOUNCE_MS = 1_000L
         private const val TAMPER_CONTENT_CHECK_THROTTLE_MS = 120L
         private const val TAMPER_HOME_FALLBACK_DELAY_MS = 300L
+        private const val ADULT_SITE_CHECK_THROTTLE_MS = 150L
+        private const val ADULT_SITE_ACTION_DEBOUNCE_MS = 700L
+        private const val ADULT_SITE_HOME_DELAY_MS = 120L
         private const val CALCULATOR_DEBOUNCE_MS = 1_000L
         private const val HOME_ECHO_IGNORE_MS = 800L
         private const val CHALLENGE_LAUNCH_DELAY_MS = 80L

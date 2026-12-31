@@ -3,6 +3,7 @@ package com.mathlock.app.ui.settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.mathlock.app.domain.model.NoNutNeverPolicy
 import com.mathlock.app.domain.model.PermissionHealthState
 import com.mathlock.app.domain.model.UserSettings
 import com.mathlock.app.domain.repository.AuthActionResult
@@ -255,6 +256,18 @@ class SettingsViewModel(
         viewModelScope.launch {
             preferencesRepository.setUnlockDurationMinutes(clamped)
             cloudSyncRepository?.scheduleProgressPush()
+        }
+    }
+
+    fun onEnableNoNutNeverLock(durationMs: Long) {
+        val now = System.currentTimeMillis()
+        val currentUntil = uiState.value.userSettings.noNutNeverLockedUntilEpochMs
+        if (NoNutNeverPolicy.isActivelyLocked(currentUntil, now)) {
+            return
+        }
+        val clampedDuration = NoNutNeverPolicy.clampNewLockDurationMs(durationMs)
+        viewModelScope.launch {
+            preferencesRepository.setNoNutNeverLockedUntilEpochMs(now + clampedDuration)
         }
     }
 

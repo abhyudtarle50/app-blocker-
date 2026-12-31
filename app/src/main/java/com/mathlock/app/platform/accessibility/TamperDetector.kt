@@ -66,11 +66,55 @@ object TamperDetector {
     fun shouldGuardAppInfo(
         protectedPackages: Set<String>,
         permanentBlockedApps: Map<String, Long>,
-        nowEpochMs: Long = System.currentTimeMillis()
+        nowEpochMs: Long = System.currentTimeMillis(),
+        noNutNeverLockedUntilEpochMs: Long = 0L
     ): Boolean {
         val hasActiveMathProtection = protectedPackages.isNotEmpty()
         val hasActivePermanentBlock = permanentBlockedApps.values.any { it > nowEpochMs }
-        return hasActiveMathProtection || hasActivePermanentBlock
+        val hasActiveNoNutNever = noNutNeverLockedUntilEpochMs > nowEpochMs
+        return hasActiveMathProtection || hasActivePermanentBlock || hasActiveNoNutNever
+    }
+
+    /**
+     * Matches Android's Private DNS configuration dialog so users cannot disable
+     * Private DNS while the No Nut Never commitment lock is active.
+     * Deliberately separate from [isTamperScreen] so normal Settings navigation
+     * (including rows that merely mention "Private DNS") is never blocked.
+     */
+    fun isPrivateDnsSettingsScreen(texts: Iterable<String>): Boolean {
+        var sawPrivateDns = false
+        var sawProviderHostnameField = false
+        var sawOff = false
+        var sawAutomatic = false
+        var sawSave = false
+        var sawModeOption = false
+
+        for (raw in texts) {
+            val normalized = raw.trim().lowercase()
+            if (normalized.isEmpty()) continue
+            if (normalized.contains("private dns")) {
+                sawPrivateDns = true
+            }
+            if (normalized.contains("private dns provider hostname") ||
+                normalized.contains("enter hostname of dns provider") ||
+                normalized.contains("specified dns") ||
+                normalized.contains("designated private dns")
+            ) {
+                sawProviderHostnameField = true
+            }
+            if (normalized == "off") sawOff = true
+            if (normalized == "automatic" || normalized == "auto" || normalized == "opportunistic") {
+                sawAutomatic = true
+            }
+            if (normalized == "save") sawSave = true
+            if (normalized == "on" || normalized.contains("hostname")) {
+                sawModeOption = true
+            }
+        }
+
+        if (!sawPrivateDns) return false
+        if (sawProviderHostnameField) return true
+        return sawOff && sawAutomatic && (sawSave || sawModeOption)
     }
 
     /**

@@ -104,6 +104,28 @@ object SystemPermissionIntents {
         return openAppDetailsSettings(context)
     }
 
+    fun openPrivateDnsSettings(
+        context: Context,
+        allowTemporaryBypass: Boolean = true
+    ): Boolean {
+        if (allowTemporaryBypass) {
+            LockCoordinator.allowTemporarySettingsAccess()
+        }
+        val wirelessIntent = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStart(context, wirelessIntent)) {
+            return true
+        }
+        val settingsIntent = Intent(Settings.ACTION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStart(context, settingsIntent)) {
+            return true
+        }
+        return openAppDetailsSettings(context)
+    }
+
     fun openAppDetailsSettings(context: Context): Boolean {
         LockCoordinator.allowTemporarySettingsAccess()
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
