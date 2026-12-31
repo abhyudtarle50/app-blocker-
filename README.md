@@ -8,7 +8,7 @@ An Android app blocker and digital discipline tool (`com.mathlock.app`) built wi
 
 - **Math Unlock** — Intercepts launches of protected apps and requires solving a dynamically generated math problem before granting temporary access. Difficulty adapts over time based on your performance.
 - **Irreversible Permanent Block (Hours / Days / Months)** — Lock selected apps for a chosen duration in **Hours** (1–23h), **Days** (1–30d), or **Months** (1–12m) with no early-cancel button until the timer expires.
-- **No Nut Never (Incognito + Adult Site Filter)** — Optional protection mode that blocks browser incognito/private tabs and filters adult websites via the Accessibility Service.
+- **No Nut Never (Adult Site Filter + Timer Lock)** — Optional mode locked for at least 1 week (up to 1 year) that filters adult websites via browser address bars (without blocking non-adult incognito browsing), guards Private DNS settings while active, and includes optional Cloudflare Family Private DNS (`family.cloudflare-dns.com`) guidance.
 - **`ChallengeAntiCheatMatcher`** — Three-layer anti-cheat guard active during math challenges:
   1. Dynamic browser discovery via `ACTION_VIEW` (`https://example.com`)
   2. Explicit blocking of Search / Lens / Circle to Search, AI chatbots, and math-solver apps

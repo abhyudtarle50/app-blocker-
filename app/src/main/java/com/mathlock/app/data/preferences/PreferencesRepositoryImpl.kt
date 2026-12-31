@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
+import com.mathlock.app.domain.model.NoNutNeverPolicy
 import com.mathlock.app.domain.model.PermanentBlockPolicy
 import com.mathlock.app.domain.model.UserSettings
 import com.mathlock.app.domain.repository.PreferencesRepository
@@ -191,6 +192,40 @@ class PreferencesRepositoryImpl(
         }
     }
 
+    override fun observeNoNutNeverLockedUntilEpochMs(): Flow<Long> = dataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { prefs -> prefs[MathLockPreferences.NO_NUT_NEVER_LOCKED_UNTIL_EPOCH_MS] ?: 0L }
+
+    override suspend fun getNoNutNeverLockedUntilEpochMs(): Long {
+        val stored = observeNoNutNeverLockedUntilEpochMs().first()
+        if (stored > 0L && !NoNutNeverPolicy.isActivelyLocked(stored, System.currentTimeMillis())) {
+            dataStore.edit { prefs ->
+                prefs.remove(MathLockPreferences.NO_NUT_NEVER_LOCKED_UNTIL_EPOCH_MS)
+            }
+            return 0L
+        }
+        return stored
+    }
+
+    override suspend fun setNoNutNeverLockedUntilEpochMs(untilEpochMs: Long) {
+        val now = System.currentTimeMillis()
+        dataStore.edit { prefs ->
+            val current = prefs[MathLockPreferences.NO_NUT_NEVER_LOCKED_UNTIL_EPOCH_MS] ?: 0L
+            val resolved = NoNutNeverPolicy.resolveLockedUntilEpochMs(
+                currentUntilEpochMs = current,
+                requestedUntilEpochMs = untilEpochMs,
+                nowEpochMs = now
+            )
+            if (resolved > 0L) {
+                prefs[MathLockPreferences.NO_NUT_NEVER_LOCKED_UNTIL_EPOCH_MS] = resolved
+            } else {
+                prefs.remove(MathLockPreferences.NO_NUT_NEVER_LOCKED_UNTIL_EPOCH_MS)
+            }
+        }
+    }
+
     private fun challengeDeadlineKey(packageName: String): Preferences.Key<Long> =
         longPreferencesKey("challenge_deadline_$packageName")
 
@@ -221,7 +256,9 @@ class PreferencesRepositoryImpl(
             onboardingCompleted = this[MathLockPreferences.ONBOARDING_COMPLETED]
                 ?: UserSettings.DEFAULT_ONBOARDING_COMPLETED,
             hasDismissedWelcome = this[MathLockPreferences.HAS_DISMISSED_WELCOME]
-                ?: UserSettings.DEFAULT_HAS_DISMISSED_WELCOME
+                ?: UserSettings.DEFAULT_HAS_DISMISSED_WELCOME,
+            noNutNeverLockedUntilEpochMs = this[MathLockPreferences.NO_NUT_NEVER_LOCKED_UNTIL_EPOCH_MS]
+                ?: UserSettings.DEFAULT_NO_NUT_NEVER_LOCKED_UNTIL_EPOCH_MS
         )
     }
 }

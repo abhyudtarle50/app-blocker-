@@ -39,4 +39,10 @@ interface PreferencesRepository {
         UserSettings.DEFAULT_UNLOCK_DURATION_MINUTES
 
     suspend fun setAppUnlockDurationMinutes(packageName: String, minutes: Int) {}
+
+    fun observeNoNutNeverLockedUntilEpochMs(): Flow<Long> = flowOf(0L)
+
+    suspend fun getNoNutNeverLockedUntilEpochMs(): Long = 0L
+
+    suspend fun setNoNutNeverLockedUntilEpochMs(untilEpochMs: Long) {}
 }

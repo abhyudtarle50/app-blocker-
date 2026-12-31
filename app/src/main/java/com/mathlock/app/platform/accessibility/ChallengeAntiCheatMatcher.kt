@@ -108,6 +108,8 @@ object ChallengeAntiCheatMatcher {
         return browsers
     }
 
+    fun getCachedBrowsers(): Set<String> = cachedBrowserPackages
+
     internal fun setCachedBrowsersForTest(browsers: Set<String>) {
         cachedBrowserPackages = browsers.map { it.lowercase() }.toSet()
     }

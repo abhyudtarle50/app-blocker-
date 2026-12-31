@@ -2,7 +2,12 @@ package com.mathlock.app.ui.settings
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Build
+import android.text.format.DateFormat
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -22,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -45,6 +51,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -59,12 +69,15 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.size
 import com.mathlock.app.BuildConfig
+import com.mathlock.app.domain.model.NoNutNeverPolicy
+import com.mathlock.app.domain.model.NoNutNeverUnit
 import com.mathlock.app.domain.model.PermissionHealthState
 import com.mathlock.app.domain.model.PermissionStatus
 import com.mathlock.app.domain.model.UserSettings
 import com.mathlock.app.platform.permissions.SystemPermissionIntents
 import com.mathlock.app.ui.components.InfoSectionCard
 import com.mathlock.app.ui.components.RestrictedSettingsHelperBanner
+import java.util.Date
 
 private val DURATION_PRESETS = listOf(1, 5, 10, 15, 30, 60)
 
@@ -158,6 +171,13 @@ fun SettingsScreen(
         }
 
         item {
+            NoNutNeverCard(
+                lockedUntilEpochMs = settings.noNutNeverLockedUntilEpochMs,
+                onEnableLock = viewModel::onEnableNoNutNeverLock
+            )
+        }
+
+        item {
             PermissionHealthCard(
                 health = health,
                 onRefresh = viewModel::refreshPermissions,
@@ -181,6 +201,227 @@ fun SettingsScreen(
             )
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun NoNutNeverCard(
+    lockedUntilEpochMs: Long,
+    onEnableLock: (Long) -> Unit
+) {
+    val context = LocalContext.current
+    val nowMs = System.currentTimeMillis()
+    val isLocked = NoNutNeverPolicy.isActivelyLocked(lockedUntilEpochMs, nowMs)
+    var showLockDialog by remember { mutableStateOf(false) }
+
+    val formattedUntil = remember(lockedUntilEpochMs, context) {
+        if (lockedUntilEpochMs > 0L) {
+            val date = Date(lockedUntilEpochMs)
+            val dateStr = DateFormat.getMediumDateFormat(context).format(date)
+            val timeStr = DateFormat.getTimeFormat(context).format(date)
+            "$dateStr, $timeStr"
+        } else {
+            ""
+        }
+    }
+    val remainingText = remember(lockedUntilEpochMs, nowMs) {
+        NoNutNeverPolicy.formatRemaining(lockedUntilEpochMs, nowMs)
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "No Nut Never",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Filters adult websites in browsers. Incognito-only browsing stays allowed.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = isLocked,
+                    enabled = !isLocked,
+                    onCheckedChange = { checked ->
+                        if (checked && !isLocked) {
+                            showLockDialog = true
+                        }
+                    }
+                )
+            }
+
+            if (isLocked) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = "Locked until $formattedUntil ($remainingText)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "If you want to tighten filtering, use this DNS in your phone settings: ${NoNutNeverPolicy.PRIVATE_DNS_HOSTNAME}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    TextButton(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(
+                                ClipData.newPlainText("Private DNS", NoNutNeverPolicy.PRIVATE_DNS_HOSTNAME)
+                            )
+                            Toast.makeText(
+                                context,
+                                "Copied ${NoNutNeverPolicy.PRIVATE_DNS_HOSTNAME}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    ) {
+                        Text(text = "Copy DNS")
+                    }
+                    TextButton(
+                        onClick = {
+                            SystemPermissionIntents.openPrivateDnsSettings(
+                                context = context,
+                                allowTemporaryBypass = !isLocked
+                            )
+                        }
+                    ) {
+                        Text(text = "Open DNS settings")
+                    }
+                }
+            }
+        }
+    }
+
+    if (showLockDialog) {
+        NoNutNeverLockDialog(
+            onDismiss = { showLockDialog = false },
+            onConfirmLock = { durationMs ->
+                showLockDialog = false
+                onEnableLock(durationMs)
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun NoNutNeverLockDialog(
+    onDismiss: () -> Unit,
+    onConfirmLock: (Long) -> Unit
+) {
+    val context = LocalContext.current
+    var selectedUnit by remember { mutableStateOf(NoNutNeverUnit.WEEKS) }
+    var selectedValue by remember { mutableIntStateOf(NoNutNeverUnit.WEEKS.defaultValue) }
+
+    val durationMs = NoNutNeverPolicy.durationMsFor(selectedUnit, selectedValue)
+    val durationLabel = NoNutNeverPolicy.formatDurationLabel(selectedUnit, selectedValue)
+    val previewUntil = remember(durationMs, context) {
+        val date = Date(System.currentTimeMillis() + durationMs)
+        val dateStr = DateFormat.getMediumDateFormat(context).format(date)
+        val timeStr = DateFormat.getTimeFormat(context).format(date)
+        "$dateStr, $timeStr"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(text = "Lock No Nut Never") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Choose how long to keep adult-site filtering locked (minimum 1 week). " +
+                        "Once enabled, it cannot be turned off until the timer expires.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    NoNutNeverUnit.entries.forEachIndexed { index, unit ->
+                        SegmentedButton(
+                            selected = selectedUnit == unit,
+                            onClick = {
+                                selectedUnit = unit
+                                selectedValue = unit.defaultValue
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = index,
+                                count = NoNutNeverUnit.entries.size
+                            )
+                        ) {
+                            Text(text = unit.tabLabel)
+                        }
+                    }
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    selectedUnit.quickSelectValues.forEach { preset ->
+                        FilterChip(
+                            selected = selectedValue == preset,
+                            onClick = { selectedValue = preset },
+                            label = { Text(text = "$preset${selectedUnit.chipSuffix}") }
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Duration: $durationLabel\nLocked until: $previewUntil",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "Cancel")
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirmLock(durationMs) }) {
+                Text(text = "Lock & Enable")
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
